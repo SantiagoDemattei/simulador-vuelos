@@ -81,10 +81,8 @@
   <div class="panel">
     <h3>Rutas aéreas</h3>
     <div id="conts"></div>
-    <label style="margin-top:6px">Peso mínimo de ruta: <b id="wv">1</b>
-      <input id="w" type="range" min="1" max="10" value="1"></label>
-    <label>Grado mínimo del nodo: <b id="dv">1</b>
-      <input id="d" type="range" min="1" max="50" value="1"></label>
+    <label style="margin-top:6px">Grado mínimo del nodo: <b id="dv">1</b>
+      <input id="d" type="range" min="1" max="31" value="1"></label>
     <button id="go">Redibujar</button>
     <div id="stats" class="muted" style="margin-top:6px"></div>
     <div class="muted" style="margin-top:6px">Rueda: zoom · arrastrar fondo: mover · arrastrar nodo: fijarlo</div>
@@ -113,7 +111,8 @@
         <option value="weight">Mayor peso (más aerolíneas)</option>
         <option value="km">Más larga (km)</option>
         <optgroup label="Cerrar aeropuertos">
-          <option value="node_degree">Aeropuerto de mayor grado (ataque)</option>
+          <option value="node_degree">Aeropuerto de mayor grado actual (ataque adaptativo)</option>
+          <option value="node_degree0">Aeropuerto de mayor grado inicial (ataque)</option>
           <option value="node_random">Aeropuerto aleatorio (falla)</option>
         </optgroup>
         <optgroup label="Quiebra de aerolíneas">
@@ -129,6 +128,8 @@
       <button id="s_ten">Romper 10</button>
       <button id="s_play">▶ Auto</button>
     </div>
+    <button id="s_close10" style="width:100%;margin-top:4px">✈ Cerrar el 10% de los aeropuertos</button>
+    <div class="muted" style="margin-top:2px">Cierra de a uno, con la estrategia de aeropuertos elegida arriba (si no hay una elegida, usa el grado inicial).</div>
 
     <h4>Cerrar aeropuerto</h4>
     <div class="muted">Clic sobre un aeropuerto, o buscalo por IATA, nombre o ciudad:</div>
@@ -345,22 +346,38 @@ CONTS.forEach(c => {
   l.append("span").attr("class","sw").style("background",contColor(c));
   l.append("span").text(c);
 });
-d3.select("#w").on("input", e => d3.select("#wv").text(e.target.value));
 d3.select("#d").on("input", e => d3.select("#dv").text(e.target.value));
 
 let current = null;
 function draw() {
   if (current) current.stop();
   const sel = new Set(d3.selectAll("#conts input").filter(function(){return this.checked;}).nodes().map(n => n.value));
-  const minW = +d3.select("#w").property("value"), minD = +d3.select("#d").property("value");
+  const minD = +d3.select("#d").property("value");
   const byId = new Map(RAW_NODES.map(([id,label,city,country,iata,continente]) =>
     [id, {id,label,city,country,iata,continente,degree:0}]));
-  let L = RAW_LINKS.filter(([s,t,w]) => w >= minW && sel.has(byId.get(s).continente) && sel.has(byId.get(t).continente));
-  L.forEach(([s,t]) => { byId.get(s).degree++; byId.get(t).degree++; });
-  const keep = new Set([...byId.values()].filter(n => n.degree >= minD).map(n => n.id));
-  L = L.filter(([s,t]) => keep.has(s) && keep.has(t));
-  const deg = new Map(); L.forEach(([s,t]) => { deg.set(s,(deg.get(s)||0)+1); deg.set(t,(deg.get(t)||0)+1); });
-  const nodes = [...keep].filter(id => deg.has(id)).map(id => Object.assign(byId.get(id), {degree: deg.get(id)}));
+  let L = RAW_LINKS.filter(([s,t]) => sel.has(byId.get(s).continente) && sel.has(byId.get(t).continente));
+
+  // grado no dirigido: cantidad de vecinos distintos (igual que en Gu del notebook)
+  function vecinos(L) {
+    const nb = new Map();
+    L.forEach(([s,t]) => {
+      if (!nb.has(s)) nb.set(s, new Set());
+      if (!nb.has(t)) nb.set(t, new Set());
+      nb.get(s).add(t); nb.get(t).add(s);
+    });
+    return nb;
+  }
+
+  // poda iterativa: se repite hasta que todos los nodos cumplan el grado mínimo (k-core)
+  let nb;
+  while (true) {
+    nb = vecinos(L);
+    const keep = new Set([...nb].filter(([, v]) => v.size >= minD).map(([id]) => id));
+    const L2 = L.filter(([s,t]) => keep.has(s) && keep.has(t));
+    if (L2.length === L.length) break;
+    L = L2;
+  }
+  const nodes = [...nb].map(([id, v]) => Object.assign(byId.get(id), {degree: v.size}));
   const links = L.map(([source,target,weight,km]) => ({source,target,weight,km}));
   const r = d3.scaleSqrt().domain([1, d3.max(nodes, d => d.degree) || 1]).range([2, 14]);
 
@@ -389,7 +406,7 @@ draw();
 const SIM2 = (() => {
   const box = document.getElementById("t2");
   let width, height, svg, gRoot, linkG, nodeG, link, node, sim, transform = d3.zoomIdentity;
-  let nodes = [], active = [], edges = [], alive = [], history = [], E0 = 1, lastComps = 0, bankrupt = new Set();
+  let nodes = [], active = [], edges = [], alive = [], history = [], E0 = 1, OUT0 = 0, lastComps = 0, bankrupt = new Set();
   const apByLabel = new Map();
   let initialized = false, timer = null;
   const MAX_ALL_PAIRS = 1200;   // límite de nodos para eficiencia / intermediación (O(V·E))
@@ -456,6 +473,7 @@ const SIM2 = (() => {
   d3.select("#s_load").on("click", load);
   d3.select("#s_one").on("click", () => breakN(1));
   d3.select("#s_ten").on("click", () => breakN(10));
+  d3.select("#s_close10").on("click", close10);
   d3.select("#s_play").on("click", () => timer ? stopAuto() : startAuto());
   d3.selectAll("input[name=s_col]").on("change", recolor);
 
@@ -517,6 +535,7 @@ const SIM2 = (() => {
 
     const m = computeMetrics();
     E0 = m.eff || 1;
+    OUT0 = m.V - m.giant;   // aeropuertos que ya estaban fuera de la gigante al cargar
     pushHistory(m);
     render(m);
     if (nodes.length > MAX_ALL_PAIRS)
@@ -649,8 +668,8 @@ const SIM2 = (() => {
   d3.select("#s_bankgo").on("click", bankFromInput);
   d3.select("#s_al").on("keydown", e => { if (e.key === "Enter") bankFromInput(); });
 
-  function step(doRender) {
-    const strat = d3.select("#s_strat").property("value");
+  function step(doRender, stratOverride) {
+    const strat = stratOverride || d3.select("#s_strat").property("value");
     if (strat.startsWith("air_")) {
       const {tot, excl} = airlineCounts();
       const cands = [...tot.keys()];
@@ -661,9 +680,12 @@ const SIM2 = (() => {
       return bankruptAirline(a, doRender);
     }
     if (strat.startsWith("node_")) {
-      const cands = active.filter(n => currentDegree(n) > 0);
+      const dg = degreeMap();
+      const cands = strat === "node_degree0" ? active : active.filter(n => (dg.get(n.id) || 0) > 0);
       if (!cands.length) return false;
-      const n = strat === "node_degree" ? d3.greatest(cands, currentDegree) : cands[Math.floor(Math.random() * cands.length)];
+      const n = strat === "node_degree"  ? d3.greatest(cands, c => dg.get(c.id) || 0)
+              : strat === "node_degree0" ? d3.greatest(cands, c => c.degree)   // grado en la red completa, sin recalcular
+              : cands[Math.floor(Math.random() * cands.length)];
       closeAirport(n, doRender);
       return true;
     }
@@ -675,6 +697,25 @@ const SIM2 = (() => {
     let ok = false;
     for (let i = 0; i < n; i++) { if (!step(i === n - 1)) break; ok = true; }
     return ok;
+  }
+  // grado actual de todos los nodos en una sola pasada (O(E))
+  function degreeMap() {
+    const m = new Map();
+    for (const e of alive) { m.set(e.s, (m.get(e.s) || 0) + 1); m.set(e.t, (m.get(e.t) || 0) + 1); }
+    return m;
+  }
+  // cierra el 10 % de los aeropuertos de la subred, de a uno
+  function close10() {
+    stopAuto();
+    const sel = d3.select("#s_strat").property("value");
+    const strat = sel.startsWith("node_") ? sel : "node_degree0";
+    const k = Math.round(nodes.length * 0.10);
+    const start = nodes.length - active.length;
+    let done = 0;
+    for (let i = 0; i < k; i++) { if (!step(i === k - 1, strat)) break; done++; }
+    const g = history.length ? history[history.length - 1].g : 0;
+    logMsg(`Cerrados ${done} aeropuertos (${(done / nodes.length * 100).toFixed(1)}%) por ${{node_degree: "grado actual", node_degree0: "grado inicial", node_random: "azar"}[strat]} — ` +
+           `total cerrados ${start + done}; componente gigante ${(g * 100).toFixed(1)}% del total`, "split");
   }
   function currentDegree(d) {
     let k = 0; for (const e of alive) if (e.s === d.id || e.t === d.id) k++;
@@ -701,11 +742,14 @@ const SIM2 = (() => {
     const split = m.comps > before;
     logMsg(`✈ Cerrado ${d.iata || ""} ${d.label} (${d.city}) — ${cut.size} rutas cortadas` +
            (split ? `  → la red quedó en ${m.comps} componentes` : ""), split ? "split" : "close");
-    const closed = nodes.filter(n => !active.includes(n));
-    d3.select("#s_closed").text(`Cerrados (${closed.length}): ` + closed.map(n => n.iata || n.label).join(", "));
-    refreshAirportList();
     sim.alpha(Math.max(sim.alpha(), 0.6)).restart();
-    if (doRender) render(m);
+    if (doRender) {
+      const act = new Set(active);
+      const closed = nodes.filter(n => !act.has(n));
+      d3.select("#s_closed").text(`Cerrados (${closed.length}): ` + closed.map(n => n.iata || n.label).join(", "));
+      refreshAirportList();
+      render(m);
+    }
   }
 
   function apLabel(n) { return `${n.iata || "—"} — ${n.label} (${n.city}, ${n.country})`; }
@@ -768,7 +812,8 @@ const SIM2 = (() => {
       ["Rutas perdidas", `${lost} (${pct.toFixed(1)}%)`],
       ["Componentes conexas", m.comps],
       ["Componente gigante", `${m.giant} (${(m.giant / Math.max(nodes.length,1) * 100).toFixed(1)}% del total)`],
-      ["Aeropuertos aislados", m.isolated],
+      ["Aeropuertos sin rutas (grado 0)", m.isolated],
+      ["Fuera de la componente gigante", `${m.V - m.giant} (+${m.V - m.giant - OUT0} desde el inicio)`],
       ["Eficiencia global", m.eff == null ? "—" : `${m.eff.toFixed(3)} (${(m.eff / E0 * 100).toFixed(0)}%)`],
       ["Camino medio (gigante)", m.apl == null ? "—" : m.apl.toFixed(2)]
     ];
